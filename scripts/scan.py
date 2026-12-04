@@ -1,10 +1,12 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import html
 import hashlib
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
@@ -172,9 +174,9 @@ def source_for(link):
     return next((name for domain, name in PORTALS.items() if host == domain or host.endswith("." + domain)), None)
 
 
-def json_feed(url):
+def json_feed(url, timeout=20):
     request = urllib.request.Request(url, headers={"User-Agent": "open-career-apply/1.0", "Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=20) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.load(response)
 
 
@@ -229,44 +231,85 @@ def google_listing(row, now):
                         row.get("description"), link, posted)
 
 
-def google_jobs(api_key, now):
-    reports, jobs = [], []
-    for city in ("Noida India", "Gurugram India", "Bengaluru India", "Remote India"):
-        query = '("cloud engineer" OR "DevOps engineer" OR "AI engineer" OR "machine learning engineer") ' + city
-        params = {"engine": "google_jobs", "q": query, "gl": "in", "hl": "en", "api_key": api_key}
-        found = []
+def serpapi_search(params):
+    endpoint = "https://serpapi.com/search.json?"
+    request = {**params, "async": "true"}
+    try:
+        submitted = json_feed(endpoint + urlencode(request))
+    except urllib.error.HTTPError as error:
+        if error.code != 400:
+            raise
+        details = error.read(8192).decode("utf-8", errors="replace").casefold()
+        if "ludicrous" not in details or "async" not in details:
+            raise
+        return json_feed(endpoint + urlencode(params), timeout=75)
+    metadata = submitted.get("search_metadata") or {}
+    if metadata.get("status") not in {"Queued", "Processing"}:
+        return submitted
+    search_id = metadata.get("id", "")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", search_id):
+        raise ValueError("Missing or invalid SerpApi search ID")
+    archive = f"https://serpapi.com/searches/{search_id}.json?" + urlencode({"api_key": params["api_key"]})
+    deadline = time.monotonic() + 100
+    while time.monotonic() < deadline:
+        time.sleep(4)
         try:
-            for _ in range(2):
-                data = json_feed("https://serpapi.com/search.json?" + urlencode(params))
-                if data.get("error") and not data.get("jobs_results"):
-                    provider_error = str(data["error"]).casefold()
-                    if any(phrase in provider_error for phrase in ("no jobs", "no results", "hasn't returned any results", "has not returned any results", "fully empty")):
-                        break
-                    label = "SerpApi rejected the search"
-                    if "invalid api key" in provider_error or "unauthorized" in provider_error:
-                        label = "SerpApi rejected the API key"
-                    elif any(word in provider_error for word in ("quota", "credits", "limit")):
-                        label = "SerpApi quota or rate limit reached"
-                    reports.append({"company": "Google Jobs · " + city, "error": label})
-                    break
-                found.extend(job for row in data.get("jobs_results", []) if (job := google_listing(row, now)))
-                token = (data.get("serpapi_pagination") or {}).get("next_page_token")
-                if not token:
-                    break
-                params["next_page_token"] = token
+            result = json_feed(archive, timeout=min(15, max(1, deadline - time.monotonic())))
         except urllib.error.HTTPError as error:
-            reports.append({"company": "Google Jobs · " + city, "error": f"SerpApi returned HTTP {error.code}"})
-        except (TimeoutError, urllib.error.URLError) as error:
-            reason = getattr(error, "reason", error)
-            issue = "request timed out" if isinstance(reason, TimeoutError) else "connection failed"
-            reports.append({"company": "Google Jobs · " + city, "error": "SerpApi " + issue})
-        except (OSError, ValueError, TypeError):
-            reports.append({"company": "Google Jobs · " + city, "error": "SerpApi returned an unreadable response"})
-        else:
-            if not reports or reports[-1]["company"] != "Google Jobs · " + city:
-                reports.append({"company": "Google Jobs · " + city, "matches": len(found)})
-        jobs.extend(found)
+            if error.code in {404, 502, 503, 504}:
+                continue
+            raise
+        except (TimeoutError, urllib.error.URLError):
+            continue
+        if (result.get("search_metadata") or {}).get("status") not in {"Queued", "Processing"}:
+            return result
+    raise TimeoutError("SerpApi result did not become ready within 100 seconds")
+
+
+def google_jobs_for_city(api_key, now, city):
+    reports, jobs = [], []
+    query = '("cloud engineer" OR "DevOps engineer" OR "AI engineer" OR "machine learning engineer") ' + city
+    params = {"engine": "google_jobs", "q": query, "gl": "in", "hl": "en", "api_key": api_key}
+    found = []
+    try:
+        for _ in range(2):
+            data = serpapi_search(params)
+            if data.get("error") and not data.get("jobs_results"):
+                provider_error = str(data["error"]).casefold()
+                if any(phrase in provider_error for phrase in ("no jobs", "no results", "hasn't returned any results", "has not returned any results", "fully empty")):
+                    break
+                label = "SerpApi rejected the search"
+                if "invalid api key" in provider_error or "unauthorized" in provider_error:
+                    label = "SerpApi rejected the API key"
+                elif any(word in provider_error for word in ("quota", "credits", "limit")):
+                    label = "SerpApi quota or rate limit reached"
+                reports.append({"company": "Google Jobs · " + city, "error": label})
+                break
+            found.extend(job for row in data.get("jobs_results", []) if (job := google_listing(row, now)))
+            token = (data.get("serpapi_pagination") or {}).get("next_page_token")
+            if not token:
+                break
+            params["next_page_token"] = token
+    except urllib.error.HTTPError as error:
+        reports.append({"company": "Google Jobs · " + city, "error": f"SerpApi returned HTTP {error.code}"})
+    except (TimeoutError, urllib.error.URLError) as error:
+        reason = getattr(error, "reason", error)
+        issue = "request timed out" if isinstance(reason, TimeoutError) else "connection failed"
+        reports.append({"company": "Google Jobs · " + city, "error": "SerpApi " + issue})
+    except (OSError, ValueError, TypeError):
+        reports.append({"company": "Google Jobs · " + city, "error": "SerpApi returned an unreadable response"})
+    else:
+        if not reports or reports[-1]["company"] != "Google Jobs · " + city:
+            reports.append({"company": "Google Jobs · " + city, "matches": len(found)})
+    jobs.extend(found)
     return jobs, reports
+
+
+def google_jobs(api_key, now):
+    cities = ("Noida India", "Gurugram India", "Bengaluru India", "Remote India")
+    with ThreadPoolExecutor(max_workers=len(cities)) as executor:
+        scans = list(executor.map(lambda city: google_jobs_for_city(api_key, now, city), cities))
+    return [job for jobs, _ in scans for job in jobs], [report for _, reports in scans for report in reports]
 
 
 def main():
