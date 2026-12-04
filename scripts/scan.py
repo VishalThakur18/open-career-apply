@@ -282,6 +282,14 @@ def google_jobs_for_city(api_key, now, city):
     reports, jobs = [], []
     query = '("cloud engineer" OR "DevOps engineer" OR "AI engineer" OR "machine learning engineer") ' + city
     params = {"engine": "google_jobs", "q": query, "gl": "in", "hl": "en", "api_key": api_key}
+    search_location = {
+        "Noida India": "Noida, Uttar Pradesh, India",
+        "Gurugram India": "Gurgaon, Haryana, India",
+        "Bengaluru India": "Bengaluru, Karnataka, India",
+    }.get(city)
+    if search_location:
+        params["location"] = search_location
+        params["q"] = 'cloud engineer OR devops engineer OR AI engineer OR machine learning engineer'
     found = []
     try:
         for _ in range(2):
