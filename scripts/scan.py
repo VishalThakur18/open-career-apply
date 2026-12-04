@@ -232,14 +232,23 @@ def google_listing(row, now):
 def google_jobs(api_key, now):
     reports, jobs = [], []
     for city in ("Noida India", "Gurugram India", "Bengaluru India", "Remote India"):
-        query = '("cloud engineer" OR "DevOps engineer" OR "AI engineer" OR "machine learning engineer") ("fresher" OR "entry level" OR "0-2 years" OR "1-2 years") ' + city
+        query = '("cloud engineer" OR "DevOps engineer" OR "AI engineer" OR "machine learning engineer") ' + city
         params = {"engine": "google_jobs", "q": query, "gl": "in", "hl": "en", "api_key": api_key}
         found = []
         try:
             for _ in range(2):
                 data = json_feed("https://serpapi.com/search.json?" + urlencode(params))
-                if data.get("error") and "jobs_results" not in data:
-                    raise ValueError("Provider error")
+                if data.get("error") and not data.get("jobs_results"):
+                    provider_error = str(data["error"]).casefold()
+                    if any(phrase in provider_error for phrase in ("no jobs", "no results", "hasn't returned any results", "has not returned any results", "fully empty")):
+                        break
+                    label = "SerpApi rejected the search"
+                    if "invalid api key" in provider_error or "unauthorized" in provider_error:
+                        label = "SerpApi rejected the API key"
+                    elif any(word in provider_error for word in ("quota", "credits", "limit")):
+                        label = "SerpApi quota or rate limit reached"
+                    reports.append({"company": "Google Jobs · " + city, "error": label})
+                    break
                 found.extend(job for row in data.get("jobs_results", []) if (job := google_listing(row, now)))
                 token = (data.get("serpapi_pagination") or {}).get("next_page_token")
                 if not token:
@@ -254,7 +263,8 @@ def google_jobs(api_key, now):
         except (OSError, ValueError, TypeError):
             reports.append({"company": "Google Jobs · " + city, "error": "SerpApi returned an unreadable response"})
         else:
-            reports.append({"company": "Google Jobs · " + city, "matches": len(found)})
+            if not reports or reports[-1]["company"] != "Google Jobs · " + city:
+                reports.append({"company": "Google Jobs · " + city, "matches": len(found)})
         jobs.extend(found)
     return jobs, reports
 
