@@ -78,7 +78,7 @@ el("contacts").onchange = async () => {
   const file = el("contacts").files[0];
   if (!file) return;
   try {
-    if (file.size > 100000) throw Error("Contact file must be under 100 KB.");
+    if (file.size > 1000000) throw Error("Contact file must be 1 MB or smaller.");
     const rows = JSON.parse(await file.text());
     if (!Array.isArray(rows)) throw Error("Contact file must contain a JSON array.");
     const next = new Map();
