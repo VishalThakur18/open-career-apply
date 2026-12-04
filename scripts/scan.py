@@ -1,19 +1,14 @@
 import argparse
-import concurrent.futures
 import datetime as dt
 import html
 import hashlib
-import ipaddress
 import json
 import os
 import re
-import socket
-import sys
 import urllib.request
-from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACKS = {
@@ -86,15 +81,14 @@ def city_of(location):
     return None
 
 
-def published_contact(description, company_domain):
+def published_contact(description):
     candidates = set()
     for line in description.splitlines():
-        if EXCLUDED.search(line) or not re.search(r"recruit|hiring|talent|apply|applications?|send.{0,40}(?:cv|resume|résumé)", line, re.I):
+        if EXCLUDED.search(line) or not re.search(r"(?:apply|applications?|résumé|resume|\bcv\b).{0,75}(?:@|e-?mail|contact|send)|(?:e-?mail|contact|send).{0,50}(?:recruit|talent|\bhr\b|résumé|resume|\bcv\b)", line, re.I):
             continue
         for address in ADDRESS.findall(line):
             address = address.lower()
-            domain = address.rsplit("@", 1)[1]
-            if not EXCLUDED.search(address) and (domain == company_domain or domain.endswith("." + company_domain)):
+            if not EXCLUDED.search(address):
                 candidates.add(address)
     return next(iter(candidates)) if len(candidates) == 1 else ""
 
@@ -116,141 +110,65 @@ def normalize(source, posting):
     return {
         "id": source["type"] + ":" + source["board"] + ":" + str(posting["id"]),
         "title": title, "company": source["company"], "location": location, "city": city,
-        "track": track, "url": url, "companyDomain": source["domain"], "experience": evidence[:240],
+        "track": track, "url": url, "experience": evidence[:240],
         "skills": list(dict.fromkeys(skill.lower() for skill in re.findall(SKILLS, description, re.I)))[:4],
-        "contact": "" if city.startswith("Remote ·") else published_contact(description, source["domain"]),
+        "contact": "" if city.startswith("Remote ·") else published_contact(description),
     }
 
 
-def scan(source):
-    if source["type"] == "discover":
-        return discover(source)
-    board = source["board"]
-    if not re.fullmatch(r"[a-z0-9_-]+", board):
-        raise ValueError("Invalid board name")
-    if source["type"] == "greenhouse":
-        url = f"https://boards-api.greenhouse.io/v1/boards/{board}/jobs?content=true"
-    elif source["type"] == "lever":
-        url = f"https://api.lever.co/v0/postings/{board}?mode=json"
-    else:
-        raise ValueError("Unsupported job board")
-    request = urllib.request.Request(url, headers={"User-Agent": "open-career-apply/1.0", "Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        payload = json.load(response)
-    postings = payload["jobs"] if source["type"] == "greenhouse" else payload
-    return [job for posting in postings if (job := normalize(source, posting))]
+PORTALS = {
+    "linkedin.com": "LinkedIn", "naukri.com": "Naukri", "indeed.com": "Indeed",
+    "glassdoor.com": "Glassdoor", "glassdoor.co.in": "Glassdoor", "foundit.in": "foundit",
+    "shine.com": "Shine", "timesjobs.com": "TimesJobs", "cutshort.io": "Cutshort",
+    "instahyre.com": "Instahyre", "wellfound.com": "Wellfound", "hirist.tech": "hirist",
+    "hirist.com": "hirist", "iimjobs.com": "iimjobs", "internshala.com": "Internshala",
+    "jooble.org": "Jooble", "talent.com": "Talent.com", "simplyhired.co.in": "SimplyHired",
+    "ziprecruiter.com": "ZipRecruiter", "remotive.com": "Remotive", "jobicy.com": "Jobicy",
+}
+MAX_AGE = dt.timedelta(days=30)
+UTC = dt.timezone.utc
 
 
-
-DIRECTORY = "https://raw.githubusercontent.com/pushpank-dhruw/hr-contact-directory/main/data.json"
-PERSONAL_MAIL = {"gmail.com", "yahoo.com", "yahoo.co.in", "outlook.com", "hotmail.com", "aol.com", "icloud.com", "rediffmail.com", "live.com", "proton.me", "protonmail.com", "msn.com"}
-BOARD_HOSTS = {"boards.greenhouse.io": "greenhouse", "job-boards.greenhouse.io": "greenhouse", "jobs.lever.co": "lever"}
-
-
-def company_key(name):
-    return re.sub(r"[^\w]", "", name.casefold())
-
-
-def directory_sources(rows, known):
-    employers = {}
-    for row in rows:
-        company = str(row.get("Company") or "").strip(" ,")
-        if not company:
-            continue
-        item = employers.setdefault(company_key(company), (company, Counter()))
-        domain = str(row.get("Email") or "").strip().lower().rpartition("@")[2]
-        if domain not in PERSONAL_MAIL and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}", domain):
-            item[1][domain] += 1
-    occupied = {company_key(s["company"]) for s in known}
-    return [{"type": "discover", "company": name, "domain": domains.most_common(1)[0][0] if domains else ""}
-            for key, (name, domains) in employers.items() if key not in occupied]
+def posting_date(value, now):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip().lower()
+    if value in {"just posted", "today", "just now"}:
+        return now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if value == "yesterday":
+        return now.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=1)
+    match = re.fullmatch(r"(\d+)\s+(minutes?|hours?|days?|weeks?)\s+ago", value)
+    if match:
+        amount, unit = match.groups()
+        return now - dt.timedelta(**{unit.rstrip("s") + "s": int(amount)})
+    try:
+        parsed = dt.datetime.fromisoformat(value.upper())
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
-class CareerPage(HTMLParser):
-    def __init__(self, url):
-        super().__init__()
-        self.url = url
-        self.links = []
-
-    def handle_starttag(self, tag, attrs):
-        values = dict(attrs)
-        link = values.get("href" if tag == "a" else "src") if tag in {"a", "iframe"} else None
-        if link:
-            self.links.append(urljoin(self.url, link))
+def fresh_date(value, now):
+    posted = posting_date(value, now)
+    return posted if posted is not None and dt.timedelta(0) <= now - posted <= MAX_AGE else None
 
 
-def check_public(url, domain):
-    target = urlparse(url)
-    host = target.hostname or ""
-    if target.scheme != "https" or target.username or target.password or target.port not in {None, 443}:
-        raise ValueError("Non-public career URL")
-    if host != domain and not host.endswith("." + domain):
-        raise ValueError("Career page redirected off the employer domain")
-    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
-        raise ValueError("Employer hostname did not resolve to a public address")
-
-
-def career_page(url, domain):
-    class EmployerRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            check_public(newurl, domain)
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    check_public(url, domain)
-    request = urllib.request.Request(url, headers={"User-Agent": "open-career-apply/1.0", "Accept": "text/html"})
-    with urllib.request.build_opener(EmployerRedirect()).open(request, timeout=5) as response:
-        page = CareerPage(response.geturl())
-        page.feed(response.read(768000).decode(response.headers.get_content_charset() or "utf-8", errors="replace"))
-    return page.links
-
-
-def board_from(url):
-    parsed = urlparse(url)
-    provider = BOARD_HOSTS.get(parsed.hostname)
-    parts = parsed.path.strip("/").split("/")
-    board = parse_qs(parsed.query).get("for", [""])[0] if parts[0] == "embed" and provider == "greenhouse" else parts[0]
-    if parsed.scheme == "https" and provider and re.fullmatch(r"[a-z0-9_-]+", board):
-        return provider, board
+def https_url(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlparse(value)
+        if parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password:
+            return parsed
+    except ValueError:
+        pass
     return None
 
 
-def discover(source):
-    domain = source["domain"]
-    if not domain:
-        raise ValueError("No employer domain in directory")
-    origin = "https://" + domain
-    pages = [origin + "/", origin + "/careers"]
-    boards = set()
-    for url in pages:
-        try:
-            links = career_page(url, domain)
-        except (OSError, ValueError, LookupError):
-            continue
-        boards.update(board for link in links if (board := board_from(link)))
-        if len(pages) < 4:
-            for link in links:
-                parsed = urlparse(link)
-                host = parsed.hostname or ""
-                if (host == domain or host.endswith("." + domain)) and (host.startswith("careers.") or re.search(r"/careers?(?:/|$)|/jobs(?:/|$)|/join-us(?:/|$)", parsed.path, re.I)):
-                    candidate = parsed._replace(query="", fragment="").geturl()
-                    if candidate not in pages:
-                        pages.append(candidate)
-                    if len(pages) == 4:
-                        break
-    if not boards:
-        raise ValueError("No supported public job feed found on the employer website")
-    jobs, successful = [], 0
-    for provider, board in sorted(boards)[:4]:
-        try:
-            jobs.extend(scan({**source, "type": provider, "board": board}))
-            successful += 1
-        except (OSError, ValueError, TypeError, KeyError):
-            continue
-    if not successful:
-        raise ValueError("Linked public job feeds could not be read")
-    return jobs
-
+def source_for(link):
+    parsed = https_url(link)
+    host = parsed.hostname if parsed else ""
+    return next((name for domain, name in PORTALS.items() if host == domain or host.endswith("." + domain)), None)
 
 
 def json_feed(url):
@@ -259,128 +177,116 @@ def json_feed(url):
         return json.load(response)
 
 
-def external_job(provider, title, company, location, description, link, domain=""):
-    if not company or not isinstance(link, str):
+def external_job(provider, title, company, location, description, link, posted):
+    parsed = https_url(link)
+    if not company or not parsed or not posted:
         return None
-    parsed = urlparse(link)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        return None
-    identifier = hashlib.sha256(link.encode()).hexdigest()[:24]
-    source = {"type": "portal", "board": provider, "company": company, "domain": domain}
+    query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+             if not key.lower().startswith("utm_")]
+    canonical = parsed._replace(query=urlencode(sorted(query)), fragment="").geturl()
+    identifier = hashlib.sha256(canonical.encode()).hexdigest()[:24]
+    source = {"type": "portal", "board": provider, "company": company}
     posting = {"id": identifier, "title": title, "location": {"name": location},
-               "descriptionPlain": description, "absolute_url": link}
+               "descriptionPlain": description, "absolute_url": canonical}
     job = normalize(source, posting)
     if job:
-        job["source"] = provider
+        job.update(source=provider, posted=posted.isoformat(), id="portal:" + identifier)
     return job
 
 
-def scan_remotive():
-    payload = json_feed("https://remotive.com/api/remote-jobs?category=software-dev")
+def india_remote(region):
+    return bool(re.search(r"\b(?:india|worldwide|anywhere|global)\b", region, re.I))
+
+
+def remote_jobs(provider, url, fields, now):
     jobs = []
-    for row in payload.get("jobs", []):
-        region = row.get("candidate_required_location") or ""
-        if not re.search(r"\b(?:india|worldwide|anywhere|global)\b", region, re.I):
+    for row in json_feed(url).get("jobs", []):
+        title, company, region, description, link, date = (row.get(field) for field in fields)
+        expiry = posting_date(row.get("expiryDate"), now)
+        if expiry and expiry < now:
             continue
-        link = row.get("url") or ""
-        if urlparse(link).hostname != "remotive.com":
+        if not india_remote(region or "") or source_for(link) != provider:
             continue
-        if job := external_job("Remotive", row.get("title"), row.get("company_name"),
-                               "Remote " + region, row.get("description"), link):
+        if job := external_job(provider, title, company, "Remote " + region, description, link, fresh_date(date, now)):
             jobs.append(job)
     return jobs
 
 
-def scan_google_jobs(api_key, domains):
-    jobs, reports = [], []
-    for location in ("Noida, India", "Gurugram, India", "Bengaluru, India", "Remote India"):
-        query = '("cloud engineer" OR "DevOps engineer" OR "applied AI engineer" OR "machine learning engineer") ' + location
+def google_listing(row, now):
+    posted = fresh_date((row.get("detected_extensions") or {}).get("posted_at"), now)
+    if not posted:
+        return None
+    region = row.get("location") or ""
+    if region.lower() == "work from home":
+        region = "Remote"
+    options = [(source_for(option.get("link")), option.get("link")) for option in row.get("apply_options") or []]
+    portals = [(provider, link) for provider, link in options if provider]
+    if not portals:
+        return None
+    provider, link = portals[0]
+    return external_job(provider, row.get("title"), row.get("company_name"), region,
+                        row.get("description"), link, posted)
+
+
+def google_jobs(api_key, now):
+    reports, jobs = [], []
+    for city in ("Noida India", "Gurugram India", "Bengaluru India", "Remote India"):
+        query = '("cloud engineer" OR "DevOps engineer" OR "AI engineer" OR "machine learning engineer") ("fresher" OR "entry level" OR "0-2 years" OR "1-2 years") ' + city
         params = {"engine": "google_jobs", "q": query, "gl": "in", "hl": "en", "api_key": api_key}
+        found = []
         try:
-            payload = json_feed("https://serpapi.com/search.json?" + urlencode(params))
+            for _ in range(2):
+                data = json_feed("https://serpapi.com/search.json?" + urlencode(params))
+                if data.get("error") and "jobs_results" not in data:
+                    raise ValueError("Provider error")
+                found.extend(job for row in data.get("jobs_results", []) if (job := google_listing(row, now)))
+                token = (data.get("serpapi_pagination") or {}).get("next_page_token")
+                if not token:
+                    break
+                params["next_page_token"] = token
         except (OSError, ValueError, TypeError):
-            reports.append({"company": "Google Jobs · " + location, "error": "Provider request failed. Check the API key and quota."})
-            continue
-        if payload.get("error") and "jobs_results" not in payload:
-            reports.append({"company": "Google Jobs · " + location, "error": "Provider returned no usable results. Check the provider dashboard."})
-            continue
-        count = 0
-        for row in payload.get("jobs_results", []):
-            company = row.get("company_name") or ""
-            domain = domains.get(company_key(company), "")
-            valid = []
-            for option in row.get("apply_options") or []:
-                link = option.get("link") or ""
-                parsed = urlparse(link)
-                if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-                    continue
-                host = parsed.hostname
-                priority = 0 if domain and (host == domain or host.endswith("." + domain)) else 1
-                valid.append((priority, link, option.get("title") or row.get("via") or "Google Jobs"))
-            for _, link, provider in sorted(valid, key=lambda item: item[0])[:1]:
-                description = row.get("description") or ""
-                region = row.get("location") or ""
-                if re.search(r"\bwork from home\b|\bremote\b", region, re.I) and not re.search(r"\bremote\b", region, re.I):
-                    region = "Remote " + region
-                if job := external_job(provider, row.get("title"), company, region, description, link, domain):
-                    jobs.append(job)
-                    count += 1
-        reports.append({"company": "Google Jobs · " + location, "matches": count})
+            reports.append({"company": "Google Jobs · " + city, "error": "A provider request failed. Check the API key and quota."})
+        else:
+            reports.append({"company": "Google Jobs · " + city, "matches": len(found)})
+        jobs.extend(found)
     return jobs, reports
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Refresh public job feeds without credentials")
-    parser.add_argument("--sources", type=Path, default=ROOT / "sources.json")
+    parser = argparse.ArgumentParser(description="Refresh recent job-portal listings")
     parser.add_argument("--output", type=Path, default=ROOT / "docs/jobs.json")
     args = parser.parse_args()
-    sources = json.loads(args.sources.read_text(encoding="utf-8"))
+    now = dt.datetime.now(UTC)
     jobs, reports = [], []
-    if args.sources.resolve() == (ROOT / "sources.json").resolve():
+    feeds = [
+        ("Remotive", "https://remotive.com/api/remote-jobs?category=software-dev",
+         ("title", "company_name", "candidate_required_location", "description", "url", "publication_date")),
+        ("Jobicy", "https://jobicy.com/api/v2/remote-jobs?count=20&industry=dev",
+         ("jobTitle", "companyName", "jobGeo", "jobDescription", "url", "pubDate")),
+    ]
+    for provider, url, fields in feeds:
         try:
-            with urllib.request.urlopen(DIRECTORY, timeout=30) as response:
-                directory = json.load(response)
-            if not isinstance(directory, list) or not directory:
-                raise ValueError("Directory contained no companies")
-            sources.extend(directory_sources(directory, sources))
-        except (OSError, ValueError, TypeError) as error:
-            reports.append({"company": "HR directory import", "error": str(error)})
-    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as executor:
-        futures = {executor.submit(scan, source): source for source in sources}
-        for future in concurrent.futures.as_completed(futures):
-            source = futures[future]
-            try:
-                found = future.result()
-                jobs.extend(found)
-                reports.append({"company": source["company"], "matches": len(found)})
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                reports.append({"company": source["company"], "error": str(error)})
-    if args.sources.resolve() == (ROOT / "sources.json").resolve():
-        try:
-            remote_jobs = scan_remotive()
-            jobs.extend(remote_jobs)
-            reports.append({"company": "Remotive · India-compatible remote", "matches": len(remote_jobs)})
+            found = remote_jobs(provider, url, fields, now)
+            jobs.extend(found)
+            reports.append({"company": provider, "matches": len(found)})
         except (OSError, ValueError, TypeError):
-            reports.append({"company": "Remotive", "error": "Public feed could not be read"})
-        api_key = os.environ.get("SERPAPI_API_KEY", "")
-        if api_key:
-            domains = {company_key(s["company"]): s["domain"] for s in sources if s["domain"]}
-            indexed_jobs, indexed_reports = scan_google_jobs(api_key, domains)
-            jobs.extend(indexed_jobs)
-            reports.extend(indexed_reports)
-        else:
-            reports.append({"company": "Google Jobs · portal listings", "error": "Optional SERPAPI_API_KEY is not configured"})
-    if not reports or all("error" in report for report in reports):
-        print(json.dumps(reports), file=sys.stderr)
-        return 1
-    payload = {"updated": dt.datetime.now(dt.timezone.utc).isoformat(),
-               "jobs": sorted({job["id"]: job for job in jobs}.values(), key=lambda j: (j["city"], j["company"], j["title"])), "sources": reports}
+            reports.append({"company": provider, "error": "Public feed could not be read"})
+    key = os.environ.get("SERPAPI_API_KEY", "").strip()
+    indexed = sorted(set(PORTALS.values()) - {"Remotive", "Jobicy"})
+    if key:
+        found, provider_reports = google_jobs(key, now)
+        jobs.extend(found)
+        reports.extend(provider_reports)
+    else:
+        reports.append({"company": "Google Jobs index", "error": "SERPAPI_API_KEY is required for indexed portal imports"})
+    unique = {job["id"]: job for job in jobs}
+    payload = {"updated": now.isoformat(), "jobs": sorted(unique.values(), key=lambda job: job["posted"], reverse=True),
+               "sources": reports, "indexedPortals": indexed, "indexedEnabled": bool(key)}
     temporary = args.output.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(args.output)
-    print(f"{len(jobs)} matches across {len(reports)} feeds")
-    return 0
+    print(f"{len(unique)} recent matching jobs from {len(reports)} source checks")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
