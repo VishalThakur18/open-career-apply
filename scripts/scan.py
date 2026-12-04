@@ -2,8 +2,10 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import html
+import hashlib
 import ipaddress
 import json
+import os
 import re
 import socket
 import sys
@@ -11,7 +13,7 @@ import urllib.request
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACKS = {
@@ -250,6 +252,83 @@ def discover(source):
     return jobs
 
 
+
+def json_feed(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "open-career-apply/1.0", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
+def external_job(provider, title, company, location, description, link, domain=""):
+    if not company or not isinstance(link, str):
+        return None
+    parsed = urlparse(link)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    identifier = hashlib.sha256(link.encode()).hexdigest()[:24]
+    source = {"type": "portal", "board": provider, "company": company, "domain": domain}
+    posting = {"id": identifier, "title": title, "location": {"name": location},
+               "descriptionPlain": description, "absolute_url": link}
+    job = normalize(source, posting)
+    if job:
+        job["source"] = provider
+    return job
+
+
+def scan_remotive():
+    payload = json_feed("https://remotive.com/api/remote-jobs?category=software-dev")
+    jobs = []
+    for row in payload.get("jobs", []):
+        region = row.get("candidate_required_location") or ""
+        if not re.search(r"\b(?:india|worldwide|anywhere|global)\b", region, re.I):
+            continue
+        link = row.get("url") or ""
+        if urlparse(link).hostname != "remotive.com":
+            continue
+        if job := external_job("Remotive", row.get("title"), row.get("company_name"),
+                               "Remote " + region, row.get("description"), link):
+            jobs.append(job)
+    return jobs
+
+
+def scan_google_jobs(api_key, domains):
+    jobs, reports = [], []
+    for location in ("Noida, India", "Gurugram, India", "Bengaluru, India", "Remote India"):
+        query = '("cloud engineer" OR "DevOps engineer" OR "applied AI engineer" OR "machine learning engineer") ' + location
+        params = {"engine": "google_jobs", "q": query, "gl": "in", "hl": "en", "api_key": api_key}
+        try:
+            payload = json_feed("https://serpapi.com/search.json?" + urlencode(params))
+        except (OSError, ValueError, TypeError):
+            reports.append({"company": "Google Jobs · " + location, "error": "Provider request failed. Check the API key and quota."})
+            continue
+        if payload.get("error") and "jobs_results" not in payload:
+            reports.append({"company": "Google Jobs · " + location, "error": "Provider returned no usable results. Check the provider dashboard."})
+            continue
+        count = 0
+        for row in payload.get("jobs_results", []):
+            company = row.get("company_name") or ""
+            domain = domains.get(company_key(company), "")
+            valid = []
+            for option in row.get("apply_options") or []:
+                link = option.get("link") or ""
+                parsed = urlparse(link)
+                if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                    continue
+                host = parsed.hostname
+                priority = 0 if domain and (host == domain or host.endswith("." + domain)) else 1
+                valid.append((priority, link, option.get("title") or row.get("via") or "Google Jobs"))
+            for _, link, provider in sorted(valid, key=lambda item: item[0])[:1]:
+                description = row.get("description") or ""
+                region = row.get("location") or ""
+                if re.search(r"\bwork from home\b|\bremote\b", region, re.I) and not re.search(r"\bremote\b", region, re.I):
+                    region = "Remote " + region
+                if job := external_job(provider, row.get("title"), company, region, description, link, domain):
+                    jobs.append(job)
+                    count += 1
+        reports.append({"company": "Google Jobs · " + location, "matches": count})
+    return jobs, reports
+
+
 def main():
     parser = argparse.ArgumentParser(description="Refresh public job feeds without credentials")
     parser.add_argument("--sources", type=Path, default=ROOT / "sources.json")
@@ -276,6 +355,21 @@ def main():
                 reports.append({"company": source["company"], "matches": len(found)})
             except (OSError, ValueError, KeyError, TypeError) as error:
                 reports.append({"company": source["company"], "error": str(error)})
+    if args.sources.resolve() == (ROOT / "sources.json").resolve():
+        try:
+            remote_jobs = scan_remotive()
+            jobs.extend(remote_jobs)
+            reports.append({"company": "Remotive · India-compatible remote", "matches": len(remote_jobs)})
+        except (OSError, ValueError, TypeError):
+            reports.append({"company": "Remotive", "error": "Public feed could not be read"})
+        api_key = os.environ.get("SERPAPI_API_KEY", "")
+        if api_key:
+            domains = {company_key(s["company"]): s["domain"] for s in sources if s["domain"]}
+            indexed_jobs, indexed_reports = scan_google_jobs(api_key, domains)
+            jobs.extend(indexed_jobs)
+            reports.extend(indexed_reports)
+        else:
+            reports.append({"company": "Google Jobs · portal listings", "error": "Optional SERPAPI_API_KEY is not configured"})
     if not reports or all("error" in report for report in reports):
         print(json.dumps(reports), file=sys.stderr)
         return 1
