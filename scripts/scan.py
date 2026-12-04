@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
@@ -244,8 +245,14 @@ def google_jobs(api_key, now):
                 if not token:
                     break
                 params["next_page_token"] = token
+        except urllib.error.HTTPError as error:
+            reports.append({"company": "Google Jobs · " + city, "error": f"SerpApi returned HTTP {error.code}"})
+        except (TimeoutError, urllib.error.URLError) as error:
+            reason = getattr(error, "reason", error)
+            issue = "request timed out" if isinstance(reason, TimeoutError) else "connection failed"
+            reports.append({"company": "Google Jobs · " + city, "error": "SerpApi " + issue})
         except (OSError, ValueError, TypeError):
-            reports.append({"company": "Google Jobs · " + city, "error": "A provider request failed. Check the API key and quota."})
+            reports.append({"company": "Google Jobs · " + city, "error": "SerpApi returned an unreadable response"})
         else:
             reports.append({"company": "Google Jobs · " + city, "matches": len(found)})
         jobs.extend(found)
