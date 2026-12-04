@@ -1,0 +1,56 @@
+[
+  {
+    "type": "greenhouse",
+    "board": "databricks",
+    "company": "Databricks",
+    "domain": "databricks.com"
+  },
+  {
+    "type": "greenhouse",
+    "board": "rubrik",
+    "company": "Rubrik",
+    "domain": "rubrik.com"
+  },
+  {
+    "type": "greenhouse",
+    "board": "okta",
+    "company": "Okta",
+    "domain": "okta.com"
+  },
+  {
+    "type": "greenhouse",
+    "board": "gitlab",
+    "company": "GitLab",
+    "domain": "gitlab.com"
+  },
+  {
+    "type": "greenhouse",
+    "board": "cloudflare",
+    "company": "Cloudflare",
+    "domain": "cloudflare.com"
+  },
+  {
+    "type": "greenhouse",
+    "board": "elastic",
+    "company": "Elastic",
+    "domain": "elastic.co"
+  },
+  {
+    "type": "greenhouse",
+    "board": "grafanalabs",
+    "company": "Grafana Labs",
+    "domain": "grafana.com"
+  },
+  {
+    "type": "lever",
+    "board": "meesho",
+    "company": "Meesho",
+    "domain": "meesho.com"
+  },
+  {
+    "type": "lever",
+    "board": "zeta",
+    "company": "Zeta",
+    "domain": "zeta.tech"
+  }
+]
