@@ -231,11 +231,23 @@ def google_listing(row, now):
                         row.get("description"), link, posted)
 
 
+def submit_serpapi(url):
+    for attempt in range(3):
+        try:
+            return json_feed(url)
+        except urllib.error.HTTPError as error:
+            if error.code not in {502, 503, 504} or attempt == 2:
+                raise
+            retry_after = (error.headers.get("Retry-After") or "").strip()
+            delay = min(30, int(retry_after)) if retry_after.isdigit() else (5 if attempt == 0 else 15)
+            time.sleep(delay)
+
+
 def serpapi_search(params):
     endpoint = "https://serpapi.com/search.json?"
     request = {**params, "async": "true"}
     try:
-        submitted = json_feed(endpoint + urlencode(request))
+        submitted = submit_serpapi(endpoint + urlencode(request))
     except urllib.error.HTTPError as error:
         if error.code != 400:
             raise
@@ -307,7 +319,7 @@ def google_jobs_for_city(api_key, now, city):
 
 def google_jobs(api_key, now):
     cities = ("Noida India", "Gurugram India", "Bengaluru India", "Remote India")
-    with ThreadPoolExecutor(max_workers=len(cities)) as executor:
+    with ThreadPoolExecutor(max_workers=2) as executor:
         scans = list(executor.map(lambda city: google_jobs_for_city(api_key, now, city), cities))
     return [job for jobs, _ in scans for job in jobs], [report for _, reports in scans for report in reports]
 
