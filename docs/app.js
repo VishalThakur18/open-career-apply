@@ -5,7 +5,6 @@ const scope = "https://www.googleapis.com/auth/gmail.send";
 const emailPattern = /^[A-Z0-9._+%-]+@[A-Z0-9.-]+\.[A-Z]{2,}$/i;
 const limit = 5;
 let jobs = [];
-let contacts = new Map();
 let session;
 let busy = false;
 const selected = new Set();
@@ -71,36 +70,9 @@ const keyFor = (email, job) => "career-apply:" + email.toLowerCase() + ":" + job
 const record = job => session && localStorage.getItem(keyFor(session.email, job));
 function contactFor(job) {
   if (job.city.startsWith("Remote ·")) return "";
-  return job.contact || contacts.get(job.companyDomain)?.email || "";
+  return job.contact || "";
 }
 const eligible = job => emailPattern.test(contactFor(job)) && !record(job);
-el("contacts").onchange = async () => {
-  const file = el("contacts").files[0];
-  if (!file) return;
-  try {
-    if (file.size > 1000000) throw Error("Contact file must be 1 MB or smaller.");
-    const rows = JSON.parse(await file.text());
-    if (!Array.isArray(rows)) throw Error("Contact file must contain a JSON array.");
-    const next = new Map();
-    for (const row of rows) {
-      if (!row || typeof row.domain !== "string" || typeof row.email !== "string") throw Error("Each contact needs a domain, email and source.");
-      const domain = row.domain.trim().toLowerCase(), email = row.email.trim().toLowerCase();
-      const source = new URL(row.source);
-      if (!emailPattern.test(email) || email.split("@")[1] !== domain ||
-          source.protocol !== "https:" || !(source.hostname === domain || source.hostname.endsWith("." + domain))) {
-        throw Error("Each contact needs a corporate email and an HTTPS source on that company’s domain.");
-      }
-      if (next.has(domain)) throw Error("Use one verified recruiting contact per company domain.");
-      next.set(domain, {email, source: source.href});
-    }
-    contacts = next;
-    selected.clear();
-    render();
-    status(contacts.size + " contacts loaded in this browser session.");
-  } catch (error) {
-    status(error.message);
-  }
-};
 function node(tag, text) {
   const result = document.createElement(tag);
   if (text) result.textContent = text;
@@ -120,6 +92,8 @@ function render() {
     title.target = "_blank";
     title.rel = "noopener noreferrer";
     const heading = node("h2"); heading.append(title);
+    const posted = new Date(job.posted);
+    if (Number.isFinite(posted.getTime())) article.append(node("small", "Posted " + posted.toLocaleDateString("en-IN", {timeZone:"Asia/Kolkata", dateStyle:"medium"})));
     article.append(heading, node("p", job.company + " · " + job.city + " · " + job.track + (job.source ? " · " + job.source : "")), node("p", job.experience));
     const sent = record(job);
     if (eligible(job)) {
@@ -133,10 +107,10 @@ function render() {
         updateApply();
       };
       const label = node("label");
-      label.append(checkbox, document.createTextNode(" Apply via " + contactFor(job)));
+      label.append(checkbox, document.createTextNode(" Apply via listed recruiting email " + contactFor(job)));
       article.append(label);
       const source = node("a", "Contact source");
-      source.href = job.contact ? job.url : contacts.get(job.companyDomain).source;
+      source.href = job.url;
       source.target = "_blank";
       source.rel = "noopener noreferrer";
       article.append(source);
@@ -153,7 +127,7 @@ function render() {
     article.append(application);
     list.append(article);
   }
-  if (!count) list.append(node("p", "No matching jobs in the current feeds."));
+  if (!count) list.append(node("p", "No matching jobs posted in the last 30 days in the connected feeds."));
   updateApply();
 }
 
@@ -273,7 +247,13 @@ try {
   const response = await fetch("./jobs.json", { cache: "no-store" });
   if (!response.ok) throw Error("Job feed unavailable.");
   const snapshot = await response.json();
-  jobs = snapshot.jobs;
+  const now = Date.now();
+  const cutoff = now - 30 * 86400000;
+  jobs = snapshot.jobs.filter(job => {const posted = Date.parse(job.posted);return posted >= cutoff && posted <= now;});
+  if (Array.isArray(snapshot.indexedPortals)) {
+    const note = snapshot.indexedEnabled ? "Indexed providers: " : "Indexed providers (API key required): ";
+    el("sources").append(node("li", note + snapshot.indexedPortals.join(", ")));
+  }
   el("freshness").textContent = snapshot.updated ? "Last scan " + new Date(snapshot.updated).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) + " IST" : "The first job scan has not run yet.";
   for (const source of snapshot.sources) el("sources").append(node("li", source.company + " · " + (source.error || source.matches + " matches")));
   render();
