@@ -120,7 +120,7 @@ function render() {
     title.target = "_blank";
     title.rel = "noopener noreferrer";
     const heading = node("h2"); heading.append(title);
-    article.append(heading, node("p", job.company + " · " + job.city + " · " + job.track), node("p", job.experience));
+    article.append(heading, node("p", job.company + " · " + job.city + " · " + job.track + (job.source ? " · " + job.source : "")), node("p", job.experience));
     const sent = record(job);
     if (eligible(job)) {
       const checkbox = node("input");
@@ -144,6 +144,13 @@ function render() {
       article.append(node("small", sent === "pending" ? "Send unconfirmed. Check Gmail Sent before retrying." :
         sent ? "Sent from this browser" : "Apply through the official posting."));
     }
+    const applyLink = node("a", "Open application");
+    if (href.protocol === "https:") applyLink.href = href.href;
+    applyLink.target = "_blank";
+    applyLink.rel = "noopener noreferrer";
+    const application = node("p");
+    application.append(applyLink);
+    article.append(application);
     list.append(article);
   }
   if (!count) list.append(node("p", "No matching jobs in the current feeds."));
@@ -235,7 +242,33 @@ el("select").onclick = () => {
   render();
 };
 el("apply").onclick = apply;
-el("city").onchange = el("track").onchange = render;
+
+const portalSearch = node("p");
+portalSearch.setAttribute("aria-label", "Search external job portals");
+el("freshness").after(portalSearch);
+function updatePortalSearch() {
+  const roles = {Cloud: "Cloud Engineer", DevOps: "DevOps Engineer", "Applied AI": "Applied AI Engineer"};
+  const role = roles[el("track").value] || "Cloud DevOps AI Engineer";
+  const city = el("city").value || "India";
+  const remote = city === "Remote";
+  const linkedin = new URL("https://www.linkedin.com/jobs/search/");
+  linkedin.search = new URLSearchParams({keywords: role, location: remote ? "India" : city, f_E: "2"});
+  if (remote) linkedin.searchParams.set("f_WT", "2");
+  const indeed = new URL("https://in.indeed.com/jobs");
+  indeed.search = new URLSearchParams({q: role, l: city});
+  const slug = value => value.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-");
+  const naukri = "https://www.naukri.com/" + slug(role) + "-jobs" + (city === "India" ? "" : "-in-" + slug(city));
+  portalSearch.replaceChildren(document.createTextNode("Search more jobs: "));
+  for (const [label, href] of [["LinkedIn", linkedin.href], ["Naukri", naukri], ["Indeed", indeed.href]]) {
+    const link = node("a", label);
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    portalSearch.append(link, document.createTextNode("  "));
+  }
+}
+updatePortalSearch();
+el("city").onchange = el("track").onchange = () => {render();updatePortalSearch();};
 try {
   const response = await fetch("./jobs.json", { cache: "no-store" });
   if (!response.ok) throw Error("Job feed unavailable.");
