@@ -1,0 +1,42 @@
+{
+  "updated": "2026-12-04T08:41:24.932133+00:00",
+  "jobs": [],
+  "sources": [
+    {
+      "company": "Okta",
+      "matches": 0
+    },
+    {
+      "company": "GitLab",
+      "matches": 0
+    },
+    {
+      "company": "Databricks",
+      "matches": 0
+    },
+    {
+      "company": "Rubrik",
+      "matches": 0
+    },
+    {
+      "company": "Cloudflare",
+      "matches": 0
+    },
+    {
+      "company": "Meesho",
+      "matches": 0
+    },
+    {
+      "company": "Zeta",
+      "matches": 0
+    },
+    {
+      "company": "Grafana Labs",
+      "matches": 0
+    },
+    {
+      "company": "Elastic",
+      "matches": 0
+    }
+  ]
+}
