@@ -2,13 +2,16 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import html
+import ipaddress
 import json
 import re
+import socket
 import sys
 import urllib.request
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACKS = {
@@ -118,6 +121,8 @@ def normalize(source, posting):
 
 
 def scan(source):
+    if source["type"] == "discover":
+        return discover(source)
     board = source["board"]
     if not re.fullmatch(r"[a-z0-9_-]+", board):
         raise ValueError("Invalid board name")
@@ -134,6 +139,117 @@ def scan(source):
     return [job for posting in postings if (job := normalize(source, posting))]
 
 
+
+DIRECTORY = "https://raw.githubusercontent.com/pushpank-dhruw/hr-contact-directory/main/data.json"
+PERSONAL_MAIL = {"gmail.com", "yahoo.com", "yahoo.co.in", "outlook.com", "hotmail.com", "aol.com", "icloud.com", "rediffmail.com", "live.com", "proton.me", "protonmail.com", "msn.com"}
+BOARD_HOSTS = {"boards.greenhouse.io": "greenhouse", "job-boards.greenhouse.io": "greenhouse", "jobs.lever.co": "lever"}
+
+
+def company_key(name):
+    return re.sub(r"[^\w]", "", name.casefold())
+
+
+def directory_sources(rows, known):
+    employers = {}
+    for row in rows:
+        company = str(row.get("Company") or "").strip(" ,")
+        if not company:
+            continue
+        item = employers.setdefault(company_key(company), (company, Counter()))
+        domain = str(row.get("Email") or "").strip().lower().rpartition("@")[2]
+        if domain not in PERSONAL_MAIL and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}", domain):
+            item[1][domain] += 1
+    occupied = {company_key(s["company"]) for s in known}
+    return [{"type": "discover", "company": name, "domain": domains.most_common(1)[0][0] if domains else ""}
+            for key, (name, domains) in employers.items() if key not in occupied]
+
+
+class CareerPage(HTMLParser):
+    def __init__(self, url):
+        super().__init__()
+        self.url = url
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        link = values.get("href" if tag == "a" else "src") if tag in {"a", "iframe"} else None
+        if link:
+            self.links.append(urljoin(self.url, link))
+
+
+def check_public(url, domain):
+    target = urlparse(url)
+    host = target.hostname or ""
+    if target.scheme != "https" or target.username or target.password or target.port not in {None, 443}:
+        raise ValueError("Non-public career URL")
+    if host != domain and not host.endswith("." + domain):
+        raise ValueError("Career page redirected off the employer domain")
+    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
+        raise ValueError("Employer hostname did not resolve to a public address")
+
+
+def career_page(url, domain):
+    class EmployerRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            check_public(newurl, domain)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    check_public(url, domain)
+    request = urllib.request.Request(url, headers={"User-Agent": "open-career-apply/1.0", "Accept": "text/html"})
+    with urllib.request.build_opener(EmployerRedirect()).open(request, timeout=5) as response:
+        page = CareerPage(response.geturl())
+        page.feed(response.read(768000).decode(response.headers.get_content_charset() or "utf-8", errors="replace"))
+    return page.links
+
+
+def board_from(url):
+    parsed = urlparse(url)
+    provider = BOARD_HOSTS.get(parsed.hostname)
+    parts = parsed.path.strip("/").split("/")
+    board = parse_qs(parsed.query).get("for", [""])[0] if parts[0] == "embed" and provider == "greenhouse" else parts[0]
+    if parsed.scheme == "https" and provider and re.fullmatch(r"[a-z0-9_-]+", board):
+        return provider, board
+    return None
+
+
+def discover(source):
+    domain = source["domain"]
+    if not domain:
+        raise ValueError("No employer domain in directory")
+    origin = "https://" + domain
+    pages = [origin + "/", origin + "/careers"]
+    boards = set()
+    for url in pages:
+        try:
+            links = career_page(url, domain)
+        except (OSError, ValueError, LookupError):
+            continue
+        boards.update(board for link in links if (board := board_from(link)))
+        if len(pages) < 4:
+            for link in links:
+                parsed = urlparse(link)
+                host = parsed.hostname or ""
+                if (host == domain or host.endswith("." + domain)) and (host.startswith("careers.") or re.search(r"/careers?(?:/|$)|/jobs(?:/|$)|/join-us(?:/|$)", parsed.path, re.I)):
+                    candidate = parsed._replace(query="", fragment="").geturl()
+                    if candidate not in pages:
+                        pages.append(candidate)
+                    if len(pages) == 4:
+                        break
+    if not boards:
+        raise ValueError("No supported public job feed found on the employer website")
+    jobs, successful = [], 0
+    for provider, board in sorted(boards)[:4]:
+        try:
+            jobs.extend(scan({**source, "type": provider, "board": board}))
+            successful += 1
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    if not successful:
+        raise ValueError("Linked public job feeds could not be read")
+    return jobs
+
+
 def main():
     parser = argparse.ArgumentParser(description="Refresh public job feeds without credentials")
     parser.add_argument("--sources", type=Path, default=ROOT / "sources.json")
@@ -141,7 +257,16 @@ def main():
     args = parser.parse_args()
     sources = json.loads(args.sources.read_text(encoding="utf-8"))
     jobs, reports = [], []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+    if args.sources.resolve() == (ROOT / "sources.json").resolve():
+        try:
+            with urllib.request.urlopen(DIRECTORY, timeout=30) as response:
+                directory = json.load(response)
+            if not isinstance(directory, list) or not directory:
+                raise ValueError("Directory contained no companies")
+            sources.extend(directory_sources(directory, sources))
+        except (OSError, ValueError, TypeError) as error:
+            reports.append({"company": "HR directory import", "error": str(error)})
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as executor:
         futures = {executor.submit(scan, source): source for source in sources}
         for future in concurrent.futures.as_completed(futures):
             source = futures[future]
@@ -155,7 +280,7 @@ def main():
         print(json.dumps(reports), file=sys.stderr)
         return 1
     payload = {"updated": dt.datetime.now(dt.timezone.utc).isoformat(),
-               "jobs": sorted(jobs, key=lambda j: (j["city"], j["company"], j["title"])), "sources": reports}
+               "jobs": sorted({job["id"]: job for job in jobs}.values(), key=lambda j: (j["city"], j["company"], j["title"])), "sources": reports}
     temporary = args.output.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(args.output)
